@@ -545,22 +545,37 @@ class HabrClient(BaseJobSiteClient):
         sitekey: str,
         email: str,
         password: str,
+        nickname: str | None = None,
     ) -> dict[str, Any]:
+        """POST ``/ru/register/start`` с свежей капчей.
+
+        Если ``nickname`` не передан — берётся ``email.split("@")[0]``
+        (исторический дефолт). Передаётся параметром, потому что
+        вызывающий код (``register_habr_account``) может ретраить
+        POST с рандомизированным никнеймом — habr возвращает
+        ``{"errors":{"nickname":"Никнейм недоступен для регистрации"}}``
+        даже на «свежую» local-part temp-почты, если такой ник уже
+        кем-то зарегистрирован на habr.
+        """
         logger.info("[account] решаю капчу для регистрации")
         captcha = await self._solver.solve(register_link, sitekey)
         if not captcha.success:
             raise RuntimeError(f"Капча не решена: {captcha.error}")
 
+        effective_nickname = nickname or email.split("@")[0]
         payload = {
             "email": email,
-            "nickname": email.split("@")[0],
+            "nickname": effective_nickname,
             "password1": password,
             "password2": password,
             "agree": "on",
             "cplcy": "on",
             "smart-token": captcha.token,
         }
-        logger.info("[account] POST /ru/register/start (email=%s)", email)
+        logger.info(
+            "[account] POST /ru/register/start (email=%s, nickname=%s)",
+            email, effective_nickname,
+        )
         async with self.session.post(
             f"{ACCOUNT_BASE}/ru/register/start/{page_token}",
             data=payload,

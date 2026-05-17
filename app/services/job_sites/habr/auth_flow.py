@@ -171,6 +171,46 @@ def _is_already_registered(resp: dict[str, Any]) -> bool:
     )
 
 
+def _is_nickname_unavailable(resp: dict[str, Any]) -> bool:
+    """Habr на ``/ru/register/start`` сказал «никнейм недоступен»?
+
+    Появляется, когда habr-аккаунт с таким `login`-ом уже
+    существует (например — мы сами создавали раньше, или это
+    реальный юзер с habr.com). Сигнал — `errors.nickname` с
+    подстрокой «недоступен» / «taken» / «invalid». На такой ответ
+    ретраим start_register с рандомизированным никнеймом.
+    """
+    if resp.get("success"):
+        return False
+    errors = resp.get("errors")
+    if not isinstance(errors, dict) or "nickname" not in errors:
+        return False
+    nickname_err = str(errors.get("nickname") or "").lower()
+    return (
+        "недоступен" in nickname_err
+        or "занят" in nickname_err
+        or "taken" in nickname_err
+        or "invalid" in nickname_err
+        or "unavailable" in nickname_err
+    )
+
+
+def _randomized_nickname(base: str) -> str:
+    """Дозалить base случайным суффиксом так, чтобы влезть в лимиты habr.
+
+    Лимит habr — 30 символов, разрешены [a-z0-9_]. Берём base,
+    обрезаем до 22 символов на всякий случай, дописываем `_` и
+    7 нижне-регистровых alnum-символов (~36^7 = 78b вариантов).
+    """
+    import secrets, string
+    alphabet = string.ascii_lowercase + string.digits
+    suffix = "".join(secrets.choice(alphabet) for _ in range(7))
+    safe_base = "".join(c for c in base.lower() if c.isalnum() or c == "_")
+    if not safe_base:
+        safe_base = "user"
+    return f"{safe_base[:22]}_{suffix}"
+
+
 async def _get_temp_email_token(email: str) -> str | None:
     """Достать per-address Bearer-токен temp.coda.ink из БД по email.
 
@@ -372,15 +412,55 @@ async def register_habr_account(
             "в БД — пересоздайте ящик через ensure_platform_credentials"
         )
 
+    # До 5 попыток: первый раз с дефолтным никнеймом (email.split("@")[0]),
+    # дальше — с рандомизированным, если habr пожаловался на коллизию.
+    # 5 попыток = 5 капч (каждая ~0.005-0.01$), но реально на 99%
+    # случаев должно хватить второй (рандомные суффиксы из 36^7 ~ 78
+    # миллиардов вариантов). Капчи на ретраях не share-ятся — habr
+    # инвалидирует smart-token после первого использования.
+    _MAX_REGISTER_RETRIES = 5
+
     async with HabrClient(email=temp_email) as c:
         register_link, page_token, sitekey = await c.discover_register_flow()
-        start_resp = await c.start_register(
-            register_link=register_link,
-            page_token=page_token,
-            sitekey=sitekey,
-            email=temp_email,
-            password=password,
-        )
+
+        start_resp: dict[str, Any] = {}
+        attempted_nicknames: list[str] = []
+        current_nickname: str | None = None  # None → дефолт в start_register
+        for attempt in range(_MAX_REGISTER_RETRIES):
+            start_resp = await c.start_register(
+                register_link=register_link,
+                page_token=page_token,
+                sitekey=sitekey,
+                email=temp_email,
+                password=password,
+                nickname=current_nickname,
+            )
+            attempted_nicknames.append(
+                current_nickname or temp_email.split("@")[0]
+            )
+            if start_resp.get("success"):
+                break
+            if _is_nickname_unavailable(start_resp):
+                # Ретраим с рандомизированным никнеймом. Дополнительно
+                # после успешной регистрации мы всё равно перепишем
+                # никнейм через change_career_nickname() в
+                # verify_habr_connect_flow — финальное значение
+                # детерминировано (`derive_career_nickname(user_id)`),
+                # так что временный suffix-никнейм юзеру не видно.
+                base = temp_email.split("@")[0]
+                current_nickname = _randomized_nickname(base)
+                logger.info(
+                    "[habr.auth_flow] register_habr_account(%s): "
+                    "никнейм недоступен (attempt=%d/%d), ретрай с "
+                    "nickname=%s",
+                    temp_email, attempt + 1, _MAX_REGISTER_RETRIES,
+                    current_nickname,
+                )
+                continue
+            # Любая другая ошибка — не повторяем (включая
+            # already-registered: на этой ветке temp_email фиксирован
+            # и каптчи тратить смысла нет).
+            break
 
         if not start_resp.get("success"):
             # habr возвращает ошибку «Аккаунт с такой почтой уже
@@ -414,6 +494,13 @@ async def register_habr_account(
                     "finish_response": None,
                     "logged_in_existing": True,
                 }
+            if _is_nickname_unavailable(start_resp):
+                raise RuntimeError(
+                    f"habr.register/start: за {_MAX_REGISTER_RETRIES} "
+                    f"попыток не подобрали свободный никнейм для "
+                    f"{temp_email}; пробовали {attempted_nicknames!r}; "
+                    f"последний ответ: {start_resp!r}"
+                )
             raise RuntimeError(
                 f"habr.register/start не успешен: {start_resp!r}"
             )
