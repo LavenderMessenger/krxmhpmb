@@ -67,6 +67,7 @@ from app.services.job_sites.habr import (
     USER_AGENT,
     HabrClient,
     YandexCaptchaSolver,
+    derive_career_nickname,
     generate_password,
 )
 from app.services.temp_mail import wait_for_code
@@ -1153,6 +1154,35 @@ async def verify_habr_connect_flow(
                     "[habr.auth_flow] session persisted: user=%s",
                     user_id,
                 )
+                # После confirm_email_change на career-аккаунте всё
+                # ещё лежит исходный никнейм, выведенный из local-part
+                # временной почты регистрации. Если юзер потом
+                # переподключит площадку, register/start под новой
+                # временной почтой может отвалиться с
+                # "Никнейм недоступен для регистрации", потому что
+                # habr найдёт старый аккаунт с таким же ником. Сразу
+                # после успешного логина приводим никнейм к
+                # стабильному, выводимому из user_id, формату.
+                if flow.flow_type == "email_change":
+                    try:
+                        new_nick = derive_career_nickname(user_id)
+                        nick_ok = await client.change_career_nickname(
+                            new_nick,
+                        )
+                        logger.info(
+                            "[habr.auth_flow] post-email-change "
+                            "nickname rotate ok=%s (user=%s, "
+                            "new_nick=%s)",
+                            nick_ok, user_id, new_nick,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "[habr.auth_flow] change_career_nickname "
+                            "упал: %s (user=%s) — оставляю старый "
+                            "никнейм, повторное подключение может "
+                            "получить 'Никнейм недоступен'",
+                            exc, user_id,
+                        )
             else:
                 logger.warning(
                     "[habr.auth_flow] финальный логин не прошёл, "

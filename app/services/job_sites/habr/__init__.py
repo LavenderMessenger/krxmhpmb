@@ -183,6 +183,28 @@ def generate_password(length: int = 10) -> str:
     return "".join(random.choice(alphabet) for _ in range(length))
 
 
+def derive_career_nickname(user_id: uuid.UUID) -> str:
+    """Стабильный никнейм на career.habr.com для нашего юзера.
+
+    После ``confirm_email_change`` исходный никнейм аккаунта остаётся
+    привязанным к local-part временной почты (``55zdxkor`` для
+    ``55zdxkor@tt.coda.ink``), и если юзер позже инициирует
+    повторное подключение площадки — habr может отказать в
+    ``register/start`` со ссылкой именно на старый занятый никнейм
+    («Никнейм недоступен для регистрации»). Чтобы этого избежать,
+    мы сразу после смены email перезаписываем никнейм на стабильный,
+    выводимый из ``user_id``: одинаковый между перезапусками,
+    почти-гарантированно уникальный на habr и не утекающий из
+    префикса (например, не «d-<email_local>»).
+
+    Длина — 18 символов (``n_`` + 16 hex), что укладывается в
+    лимиты habr (3–30) с запасом.
+    """
+    import hashlib
+    h = hashlib.sha256(f"habr-career-nickname:{user_id}".encode()).hexdigest()
+    return f"n_{h[:16]}"
+
+
 async def prompt(question: str) -> str:
     """Неблокирующая обёртка над ``input`` для asyncio."""
     return await asyncio.to_thread(input, question)
@@ -331,13 +353,84 @@ class HabrClient(BaseJobSiteClient):
         await self.session.close()
 
     # ── сохранение / восстановление сессии ────────────────────────────
+    #
+    # ВНИМАНИЕ. Здесь два формата blob'а:
+    #
+    # 1) Легаси (v1): ``pickle.dumps(list(jar))`` — плоский список
+    #    ``Morsel``. На восстановлении мы клали Morsel'ы обратно через
+    #    ``jar.update_cookies({m.key: m})``. У habr такая реанимация
+    #    давала «протухшую» сессию: aiohttp при первом получении
+    #    Set-Cookie без атрибута ``Domain`` метит cookie как
+    #    «host-only» (запись в ``jar._host_only_cookies``). При
+    #    сериализации списка Morsel'ов этот флаг теряется, а
+    #    ``update_cookies`` его уже не восстановит — поэтому при
+    #    исходящем запросе на ``career.habr.com`` cookies формально
+    #    в jar лежат, но фильтр их не отдаёт (Rails-сессия едет
+    #    «голой» → habr возвращает анонимного юзера). У hh.ru та же
+    #    схема работала «удачно», потому что сервер ставит Domain
+    #    явно — там host-only флаг не использовался.
+    #
+    # 2) Текущий (v2): ``pickle.dumps({"_cookies": dict(...),
+    #    "_host_only_cookies": set(...)})``. Кладём jar внутрь как
+    #    есть (как делает официальный ``CookieJar.save``) + отдельно
+    #    сериализуем set host-only-меток. На восстановлении пишем
+    #    напрямую в ``jar._cookies`` / ``jar._host_only_cookies``,
+    #    минуя ``update_cookies``, и сессия оживает 1-в-1.
+    #
+    # На входе ``_restore_cookies_into`` поддерживает оба формата —
+    # старые записи в БД продолжают работать (хоть и с тем же багом
+    # host-only флагов; их перепишет следующий ``_persist_cookies``,
+    # т.е. ближайший успешный логин/перелогин воркера).
 
     def _cookies_to_blob(self) -> bytes:
-        return pickle.dumps(list(self.session.cookie_jar))
+        jar = self.session.cookie_jar
+        # ``_cookies`` — defaultdict[(domain, path), SimpleCookie].
+        # Кастим к обычному dict, чтобы не таскать фабрику.
+        cookies_dict = dict(getattr(jar, "_cookies", {}))
+        host_only = set(getattr(jar, "_host_only_cookies", set()))
+        payload = {
+            "version": 2,
+            "_cookies": cookies_dict,
+            "_host_only_cookies": host_only,
+        }
+        return pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL)
 
     @staticmethod
-    def _blob_to_cookies(blob: bytes) -> list:
+    def _blob_to_cookies(blob: bytes):
+        """Возвращает либо v2-словарь, либо v1-список Morsel'ов."""
         return pickle.loads(blob)
+
+    def _apply_blob_to_jar(self, blob: bytes, jar: CookieJar) -> None:
+        """Восстанавливает blob (v1 или v2) в ``jar``.
+
+        Бросает исключение, если формат неизвестен — caller сам
+        логирует и идёт в fallback (in-memory bridge).
+        """
+        payload = self._blob_to_cookies(blob)
+        # v2: dict с ключом version/_cookies.
+        if isinstance(payload, dict) and payload.get("version") == 2:
+            cookies_dict = payload.get("_cookies") or {}
+            host_only = payload.get("_host_only_cookies") or set()
+            # ``jar._cookies`` — defaultdict; обновление обычным
+            # dict.update мерджит ключи (domain, path) → SimpleCookie.
+            jar_cookies = getattr(jar, "_cookies", None)
+            if jar_cookies is None:
+                raise RuntimeError(
+                    "aiohttp.CookieJar без _cookies — несовместимая версия"
+                )
+            jar_cookies.update(cookies_dict)
+            jar_host_only = getattr(jar, "_host_only_cookies", None)
+            if jar_host_only is not None:
+                jar_host_only.update(host_only)
+            return
+        # v1: список Morsel'ов (legacy).
+        if isinstance(payload, list):
+            for cookie in payload:
+                jar.update_cookies({cookie.key: cookie})
+            return
+        raise ValueError(
+            f"неизвестный формат session blob: {type(payload).__name__}"
+        )
 
     async def _restore_cookies_into(self, jar: CookieJar) -> None:
         """Заливает cookies в свежий ``CookieJar`` из БД или бриджа."""
@@ -349,11 +442,10 @@ class HabrClient(BaseJobSiteClient):
                 blob = None
             if blob:
                 try:
-                    for cookie in self._blob_to_cookies(blob):
-                        jar.update_cookies({cookie.key: cookie})
+                    self._apply_blob_to_jar(blob, jar)
                     logger.info(
-                        "[session] cookies загружены из БД (user_id=%s)",
-                        self.user_id,
+                        "[session] cookies загружены из БД (user_id=%s, "
+                        "bytes=%d)", self.user_id, len(blob),
                     )
                     return
                 except Exception as e:
@@ -364,9 +456,11 @@ class HabrClient(BaseJobSiteClient):
         bridge_blob = _OTP_BRIDGE.get(self.email)
         if bridge_blob:
             try:
-                for cookie in self._blob_to_cookies(bridge_blob):
-                    jar.update_cookies({cookie.key: cookie})
-                logger.info("[session] cookies загружены из in-memory бриджа")
+                self._apply_blob_to_jar(bridge_blob, jar)
+                logger.info(
+                    "[session] cookies загружены из in-memory бриджа "
+                    "(email=%s, bytes=%d)", self.email, len(bridge_blob),
+                )
             except Exception as e:
                 logger.warning(
                     "[session] не удалось разобрать blob из бриджа: %s", e
@@ -806,6 +900,114 @@ class HabrClient(BaseJobSiteClient):
                 data = {"status_code": status, "url": final}
         logger.info("[career] /onboarding/complete -> %s", data)
         return data
+
+    # ── смена никнейма на career ──────────────────────────────────────
+
+    async def change_career_nickname(self, new_login: str) -> bool:
+        """Поменять ``user[login]`` на ``new_login`` в профиле career.
+
+        Используется сразу после ``confirm_email_change`` — иначе на
+        career-аккаунте остаётся никнейм, выведенный из local-part
+        временной почты, под которой шла регистрация
+        (``55zdxkor@tt.coda.ink`` → ``55zdxkor``), и при повторном
+        подключении площадки ``register/start`` падает с
+        ``{"errors":{"nickname":"Никнейм недоступен для регистрации"}}``.
+
+        Реальный запрос (см. devtools формы ``/profile/personal/edit``):
+
+        ``POST /profile/personal`` с multipart/form-data,
+        ``_method=patch``, ``authenticity_token=<csrf>``,
+        ``user[login]=<new_login>``, ``commit=Сохранить``. Rails-сторона
+        на успех делает 302 → ``/profile/personal/edit``; на
+        валидационной ошибке возвращает 200 с перерисованной формой,
+        и URL остаётся ``/profile/personal``.
+
+        Поведение:
+
+        * Если текущий никнейм уже совпадает с ``new_login`` — ничего
+          не делаем и возвращаем ``True``.
+        * После POST перепроверяем результат повторным GET'ом
+          ``/profile/personal/edit`` и сравниваем значение
+          ``input[name="user[login]"]`` с ``new_login``.
+
+        Возвращает ``True`` при подтверждённой смене, ``False`` — иначе.
+        """
+        edit_url = f"{BASE}/profile/personal/edit"
+        save_url = f"{BASE}/profile/personal"
+        try:
+            csrf, html = await self._career_page(edit_url)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "[career] change_nickname: не смог открыть %s: %s",
+                edit_url, exc,
+            )
+            return False
+        soup = BeautifulSoup(html, "html.parser")
+        login_input = soup.find("input", attrs={"name": "user[login]"})
+        if login_input is None:
+            logger.warning(
+                "[career] change_nickname: на %s нет input[name=user[login]]",
+                edit_url,
+            )
+            return False
+        current_login = str(login_input.get("value", "")).strip()
+        if current_login == new_login:
+            logger.info(
+                "[career] change_nickname: уже %s, ничего не делаю",
+                new_login,
+            )
+            return True
+
+        boundary, body = _build_multipart_fields(
+            [
+                ("_method", "patch"),
+                ("authenticity_token", csrf),
+                ("user[login]", new_login),
+                ("commit", "Сохранить"),
+            ]
+        )
+        headers = {
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+            "Referer": edit_url,
+            "Origin": BASE,
+        }
+        logger.info(
+            "[career] change_nickname: %s -> %s",
+            current_login or "<empty>", new_login,
+        )
+        async with self.session.post(
+            save_url, data=body, headers=headers,
+        ) as r:
+            status = r.status
+            final_url = str(r.url)
+        logger.info(
+            "[career] change_nickname POST status=%s url=%s",
+            status, final_url,
+        )
+        if status >= 400 or "/users/auth/" in final_url:
+            return False
+        # Перепроверяем по форме — иначе validation error на стороне
+        # habr пройдёт мимо незамеченно (POST → 200 со старым login'ом).
+        try:
+            _, html_after = await self._career_page(edit_url)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "[career] change_nickname: post-check GET упал: %s", exc,
+            )
+            return False
+        soup_after = BeautifulSoup(html_after, "html.parser")
+        login_input_after = soup_after.find(
+            "input", attrs={"name": "user[login]"},
+        )
+        if login_input_after is None:
+            return False
+        actual = str(login_input_after.get("value", "")).strip()
+        ok = actual == new_login
+        logger.info(
+            "[career] change_nickname result=%s (actual=%s expected=%s)",
+            ok, actual, new_login,
+        )
+        return ok
 
     # ── вакансии и отклики ────────────────────────────────────────────
 
