@@ -1125,6 +1125,54 @@ async def verify_habr_connect_flow(
         "[habr.auth_flow] flow finished: user=%s type=%s",
         user_id, flow.flow_type,
     )
+
+    # На этом этапе habr-аккаунт юзера уже либо переехал на основной
+    # email (ветка email_change), либо его пароль был сброшен на наш
+    # ``platform_password`` (ветка password_recovery). Сессионных
+    # cookies, привязанных к user_id, при этом ЕЩЁ нет — все предыдущие
+    # шаги работали либо на временных aiohttp-сессиях, либо через
+    # in-memory OTP-bridge под ключом ``temp_email``. Чтобы воркер
+    # сразу мог обращаться к career.habr.com без переподключения
+    # площадки, делаем полный логин под итоговой парой
+    # ``(main_email, platform_password)`` и сохраняем blob cookies в
+    # ``platform_credentials.encrypted_session`` через
+    # ``HabrClient.__aexit__``. Ошибка финального логина не должна
+    # рушить весь флоу: credential exchange уже зафиксирован у habr,
+    # а воркер при первом проходе сам перелогинится через
+    # ``ensure_authenticated_or_relogin``.
+    try:
+        async with HabrClient(
+            email=flow.main_email, user_id=user_id,
+        ) as client:
+            logged_in = await client.full_login(
+                email=flow.main_email,
+                password=platform_password,
+            )
+            if logged_in:
+                logger.info(
+                    "[habr.auth_flow] session persisted: user=%s",
+                    user_id,
+                )
+            else:
+                logger.warning(
+                    "[habr.auth_flow] финальный логин не прошёл, "
+                    "encrypted_session не сохранён (user=%s) — "
+                    "воркер сделает re-login сам", user_id,
+                )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "[habr.auth_flow] финальный логин упал с исключением: %s "
+            "(user=%s) — воркер сделает re-login сам", exc, user_id,
+        )
+
+    # Бридж под временным ключом теперь не нужен — миграция в БД
+    # уже произошла через ``__aexit__``, а cookies из branch=email_change
+    # были привязаны к ``temp_email`` и потеряли смысл.
+    temp_email = flow.extra.get("temp_email")
+    if temp_email:
+        from app.services.job_sites.habr import _OTP_BRIDGE
+        _OTP_BRIDGE.pop(temp_email, None)
+
     return {"ok": True, "flow_type": flow.flow_type}
 
 

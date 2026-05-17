@@ -46,6 +46,7 @@ from app.services.job_sites.habr.vacancy_extractor import extract_vacancy
 from app.services.job_sites.registry import PLATFORM_HABR
 from app.services.cover_letter import generate_cover_letter
 from app.services.logos import download_company_logo
+from app.services.platform_password import generate_platform_password
 from app.db.session import session_scope
 from app.db.models.vacancy_responses import VacancyResponse
 from app.db.models.resume import Resume
@@ -117,6 +118,60 @@ async def migrate_otp_bridge_to_db(habr_email: str, user_id: uuid.UUID) -> bool:
     placeholder = HabrClient(email=habr_email, user_id=user_id)
     await placeholder.save_session(user_id=user_id, blob=blob)
     return True
+
+
+async def _load_habr_login_credentials(
+    user_id: uuid.UUID,
+) -> tuple[str, str] | None:
+    """Достать пару ``(habr_email, password)`` юзера для повторного логина.
+
+    Источник истины:
+
+    * ``Resume.parsed_data["email"]`` — основной email юзера, под
+      которым в итоге живёт его habr-аккаунт (после
+      ``confirm_email_change`` или ``confirm_password_recovery``).
+      Если резюме ещё не распарсено или в нём нет email — пробуем
+      ``users.email`` как fallback.
+    * ``users.platform_password`` — детерминированный платформенный
+      пароль. Если по каким-то причинам он не записан — пересчитываем
+      его на лету через :func:`generate_platform_password`.
+
+    Возвращает ``None``, если ни в резюме, ни на ``users`` нет email —
+    в этом случае повторный логин невозможен и caller должен
+    отрапортовать ``session_expired``.
+    """
+    async with session_scope() as db:
+        user = (
+            await db.execute(select(User).where(User.id == user_id))
+        ).scalar_one_or_none()
+        if user is None:
+            logger.warning(
+                "[career] _load_habr_login_credentials: user=%s не найден",
+                user_id,
+            )
+            return None
+
+        resume_row = (
+            await db.execute(
+                select(Resume).where(Resume.user_id == user_id)
+            )
+        ).scalar_one_or_none()
+        email: str | None = None
+        parsed = resume_row.parsed_data if resume_row is not None else None
+        if isinstance(parsed, dict):
+            value = parsed.get("email")
+            if isinstance(value, str) and "@" in value:
+                email = value.strip()
+        if not email and user.email and "@" in user.email:
+            email = user.email.strip()
+        if not email:
+            return None
+
+        password = user.platform_password
+        if not password:
+            password = generate_platform_password(user.id)
+
+    return email, password
 
 
 # ---------------------------------------------------------------------------
@@ -488,19 +543,141 @@ class HabrClient(BaseJobSiteClient):
     # ── состояние сессии ──────────────────────────────────────────────
 
     async def is_authenticated(self) -> bool:
-        """Проверяет, валидна ли сессия на career.habr.com."""
-        logger.info("auth habr checking")
+        """Проверяет, валидна ли сессия на career.habr.com.
+
+        Сценарий: запрашиваем приватную страницу профиля и проверяем,
+        что career.habr.com не отредиректил нас на форму логина и в HTML
+        присутствует маркер «Ссылка на профиль» из шапки авторизованного
+        юзера. Любая сетевая ошибка / 5xx трактуется как «не залогинены»,
+        чтобы caller мог сразу инициировать повторный логин.
+        """
         try:
             async with self.session.get(f"{BASE}/profile/personal/edit") as r:
                 r.raise_for_status()
-                final = await r.text
-                await r.read()
+                final_url = str(r.url)
+                body = await r.text()
         except Exception as exc:  # noqa: BLE001
             logger.warning("[career] проверка сессии упала: %s", exc)
             return False
-        authed = "Ссылка на профиль" in final
-        logger.info("[career] сессия валидна: %s (url=%s)", authed, final)
+        # Если career перенаправил на /users/auth/* — это анонимная сессия,
+        # даже если HTTP-статус 200.
+        if "/users/auth/" in final_url:
+            logger.info(
+                "[career] сессия невалидна: редирект на форму логина (%s)",
+                final_url,
+            )
+            return False
+        authed = "Ссылка на профиль" in body
+        logger.info(
+            "[career] сессия валидна: %s (url=%s)", authed, final_url,
+        )
         return authed
+
+    # ── re-login по сохранённым в БД учётным данным ───────────────────
+
+    async def full_login(self, *, email: str, password: str) -> bool:
+        """Полный пайплайн логина: account → ident → career SSO.
+
+        Используется и при первичной регистрации (см.
+        ``verify_habr_connect_flow``), и при «протухшей» сессии
+        воркера (см. :meth:`ensure_authenticated_or_relogin`). Возвращает
+        ``True``, если в итоге залогинены и на career.habr.com.
+        """
+        try:
+            _, page_token, sitekey = await self.discover_register_flow()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "[career] discover_register_flow упал при re-login: %s", exc,
+            )
+            return False
+        try:
+            ok = await self.login(
+                page_token=page_token,
+                sitekey=sitekey,
+                email=email,
+                password=password,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "[career] login упал при re-login (email=%s): %s",
+                email, exc,
+            )
+            return False
+        if not ok:
+            logger.warning(
+                "[career] login вернул success=false при re-login (email=%s)",
+                email,
+            )
+            return False
+        try:
+            await self.sso_to_career()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[career] SSO упал при re-login: %s", exc)
+            return False
+        return True
+
+    async def relogin_from_db(self, user_id: uuid.UUID) -> bool:
+        """Подтянуть учётные данные из БД и переавторизоваться.
+
+        Логин делается под аккаунтом юзера на habr — основной email
+        достаём из распарсенного резюме (``Resume.parsed_data["email"]``),
+        пароль — из ``users.platform_password`` (детерминированно
+        пересчитываем из ``users.id`` через
+        :func:`generate_platform_password`, если по какой-то причине
+        в колонке пусто).
+
+        Возвращает ``True``, если в итоге аутентификация на
+        career.habr.com прошла.
+        """
+        creds = await _load_habr_login_credentials(user_id)
+        if creds is None:
+            logger.warning(
+                "[career] re-login невозможен: у user=%s нет main_email "
+                "в резюме",
+                user_id,
+            )
+            return False
+        email, password = creds
+        # Кладём свежий email на инстанс, чтобы последующий
+        # ``_persist_cookies`` в случае чего обновил бридж под верным
+        # ключом и чтобы from_context fallback на phone_number не
+        # «отравлял» сохранение.
+        self.email = email
+        logger.info(
+            "[career] инициирую re-login для user=%s (email=%s)",
+            user_id, email,
+        )
+        return await self.full_login(email=email, password=password)
+
+    async def ensure_authenticated_or_relogin(
+        self, user_id: uuid.UUID,
+    ) -> bool:
+        """Гарантировать валидную сессию: проверить и при необходимости
+        перелогиниться по сохранённым в БД учётным данным.
+
+        Возвращает ``True``, если после всех попыток на career.habr.com
+        мы залогинены. Cookies автоматически сохранятся в
+        ``platform_credentials.encrypted_session`` при выходе из
+        ``async with HabrClient`` (см. :meth:`__aexit__`), поэтому
+        отдельно вызывать ``save_session`` не требуется.
+        """
+        if await self.is_authenticated():
+            return True
+        logger.warning(
+            "[career] habr-сессия невалидна — пробую повторный логин "
+            "(user=%s)", user_id,
+        )
+        relogged = await self.relogin_from_db(user_id)
+        if not relogged:
+            return False
+        # Свежая проверка: убеждаемся, что после login + sso мы реально
+        # видим приватные страницы (а не сидим в анонимной сессии).
+        ok = await self.is_authenticated()
+        logger.info(
+            "[career] post-relogin is_authenticated=%s (user=%s)",
+            ok, user_id,
+        )
+        return ok
 
     async def needs_onboarding(self) -> bool:
         """True, если онбординг ещё не пройден."""
@@ -1005,9 +1182,16 @@ class HabrClient(BaseJobSiteClient):
         responses: list[dict] = []
 
         async with HabrClient.from_context(ctx) as client:
-            if not await client.is_authenticated():
+            # Перед каждым проходом — проверка сессии и, если протухла,
+            # повторный логин по сохранённым в БД учётным данным
+            # (main_email из резюме + ``users.platform_password``).
+            # Без этого протухшая сессия мгновенно обнуляет любой
+            # цикл откликов и юзер вынужден переподключать площадку
+            # руками из ``/settings``.
+            if not await client.ensure_authenticated_or_relogin(ctx.user_id):
                 logger.warning(
-                    "[career] habr-сессия невалидна — нужен повторный логин"
+                    "[career] re-login не удался — площадка вернётся "
+                    "в работу после переподключения юзером"
                 )
                 return {
                     "scraped_vacancies": scraped_vacancies,
