@@ -46,6 +46,7 @@ from app.services.job_sites.habr.vacancy_extractor import extract_vacancy
 from app.services.job_sites.registry import PLATFORM_HABR
 from app.services.cover_letter import generate_cover_letter
 from app.services.logos import download_company_logo
+from app.services.platform_password import generate_platform_password
 from app.db.session import session_scope
 from app.db.models.vacancy_responses import VacancyResponse
 from app.db.models.resume import Resume
@@ -119,6 +120,60 @@ async def migrate_otp_bridge_to_db(habr_email: str, user_id: uuid.UUID) -> bool:
     return True
 
 
+async def _load_habr_login_credentials(
+    user_id: uuid.UUID,
+) -> tuple[str, str] | None:
+    """Достать пару ``(habr_email, password)`` юзера для повторного логина.
+
+    Источник истины:
+
+    * ``Resume.parsed_data["email"]`` — основной email юзера, под
+      которым в итоге живёт его habr-аккаунт (после
+      ``confirm_email_change`` или ``confirm_password_recovery``).
+      Если резюме ещё не распарсено или в нём нет email — пробуем
+      ``users.email`` как fallback.
+    * ``users.platform_password`` — детерминированный платформенный
+      пароль. Если по каким-то причинам он не записан — пересчитываем
+      его на лету через :func:`generate_platform_password`.
+
+    Возвращает ``None``, если ни в резюме, ни на ``users`` нет email —
+    в этом случае повторный логин невозможен и caller должен
+    отрапортовать ``session_expired``.
+    """
+    async with session_scope() as db:
+        user = (
+            await db.execute(select(User).where(User.id == user_id))
+        ).scalar_one_or_none()
+        if user is None:
+            logger.warning(
+                "[career] _load_habr_login_credentials: user=%s не найден",
+                user_id,
+            )
+            return None
+
+        resume_row = (
+            await db.execute(
+                select(Resume).where(Resume.user_id == user_id)
+            )
+        ).scalar_one_or_none()
+        email: str | None = None
+        parsed = resume_row.parsed_data if resume_row is not None else None
+        if isinstance(parsed, dict):
+            value = parsed.get("email")
+            if isinstance(value, str) and "@" in value:
+                email = value.strip()
+        if not email and user.email and "@" in user.email:
+            email = user.email.strip()
+        if not email:
+            return None
+
+        password = user.platform_password
+        if not password:
+            password = generate_platform_password(user.id)
+
+    return email, password
+
+
 # ---------------------------------------------------------------------------
 # Утилиты
 # ---------------------------------------------------------------------------
@@ -126,6 +181,28 @@ async def migrate_otp_bridge_to_db(habr_email: str, user_id: uuid.UUID) -> bool:
 def generate_password(length: int = 10) -> str:
     alphabet = string.ascii_letters + string.digits
     return "".join(random.choice(alphabet) for _ in range(length))
+
+
+def derive_career_nickname(user_id: uuid.UUID) -> str:
+    """Стабильный никнейм на career.habr.com для нашего юзера.
+
+    После ``confirm_email_change`` исходный никнейм аккаунта остаётся
+    привязанным к local-part временной почты (``55zdxkor`` для
+    ``55zdxkor@tt.coda.ink``), и если юзер позже инициирует
+    повторное подключение площадки — habr может отказать в
+    ``register/start`` со ссылкой именно на старый занятый никнейм
+    («Никнейм недоступен для регистрации»). Чтобы этого избежать,
+    мы сразу после смены email перезаписываем никнейм на стабильный,
+    выводимый из ``user_id``: одинаковый между перезапусками,
+    почти-гарантированно уникальный на habr и не утекающий из
+    префикса (например, не «d-<email_local>»).
+
+    Длина — 18 символов (``n_`` + 16 hex), что укладывается в
+    лимиты habr (3–30) с запасом.
+    """
+    import hashlib
+    h = hashlib.sha256(f"habr-career-nickname:{user_id}".encode()).hexdigest()
+    return f"n_{h[:16]}"
 
 
 async def prompt(question: str) -> str:
@@ -276,13 +353,84 @@ class HabrClient(BaseJobSiteClient):
         await self.session.close()
 
     # ── сохранение / восстановление сессии ────────────────────────────
+    #
+    # ВНИМАНИЕ. Здесь два формата blob'а:
+    #
+    # 1) Легаси (v1): ``pickle.dumps(list(jar))`` — плоский список
+    #    ``Morsel``. На восстановлении мы клали Morsel'ы обратно через
+    #    ``jar.update_cookies({m.key: m})``. У habr такая реанимация
+    #    давала «протухшую» сессию: aiohttp при первом получении
+    #    Set-Cookie без атрибута ``Domain`` метит cookie как
+    #    «host-only» (запись в ``jar._host_only_cookies``). При
+    #    сериализации списка Morsel'ов этот флаг теряется, а
+    #    ``update_cookies`` его уже не восстановит — поэтому при
+    #    исходящем запросе на ``career.habr.com`` cookies формально
+    #    в jar лежат, но фильтр их не отдаёт (Rails-сессия едет
+    #    «голой» → habr возвращает анонимного юзера). У hh.ru та же
+    #    схема работала «удачно», потому что сервер ставит Domain
+    #    явно — там host-only флаг не использовался.
+    #
+    # 2) Текущий (v2): ``pickle.dumps({"_cookies": dict(...),
+    #    "_host_only_cookies": set(...)})``. Кладём jar внутрь как
+    #    есть (как делает официальный ``CookieJar.save``) + отдельно
+    #    сериализуем set host-only-меток. На восстановлении пишем
+    #    напрямую в ``jar._cookies`` / ``jar._host_only_cookies``,
+    #    минуя ``update_cookies``, и сессия оживает 1-в-1.
+    #
+    # На входе ``_restore_cookies_into`` поддерживает оба формата —
+    # старые записи в БД продолжают работать (хоть и с тем же багом
+    # host-only флагов; их перепишет следующий ``_persist_cookies``,
+    # т.е. ближайший успешный логин/перелогин воркера).
 
     def _cookies_to_blob(self) -> bytes:
-        return pickle.dumps(list(self.session.cookie_jar))
+        jar = self.session.cookie_jar
+        # ``_cookies`` — defaultdict[(domain, path), SimpleCookie].
+        # Кастим к обычному dict, чтобы не таскать фабрику.
+        cookies_dict = dict(getattr(jar, "_cookies", {}))
+        host_only = set(getattr(jar, "_host_only_cookies", set()))
+        payload = {
+            "version": 2,
+            "_cookies": cookies_dict,
+            "_host_only_cookies": host_only,
+        }
+        return pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL)
 
     @staticmethod
-    def _blob_to_cookies(blob: bytes) -> list:
+    def _blob_to_cookies(blob: bytes):
+        """Возвращает либо v2-словарь, либо v1-список Morsel'ов."""
         return pickle.loads(blob)
+
+    def _apply_blob_to_jar(self, blob: bytes, jar: CookieJar) -> None:
+        """Восстанавливает blob (v1 или v2) в ``jar``.
+
+        Бросает исключение, если формат неизвестен — caller сам
+        логирует и идёт в fallback (in-memory bridge).
+        """
+        payload = self._blob_to_cookies(blob)
+        # v2: dict с ключом version/_cookies.
+        if isinstance(payload, dict) and payload.get("version") == 2:
+            cookies_dict = payload.get("_cookies") or {}
+            host_only = payload.get("_host_only_cookies") or set()
+            # ``jar._cookies`` — defaultdict; обновление обычным
+            # dict.update мерджит ключи (domain, path) → SimpleCookie.
+            jar_cookies = getattr(jar, "_cookies", None)
+            if jar_cookies is None:
+                raise RuntimeError(
+                    "aiohttp.CookieJar без _cookies — несовместимая версия"
+                )
+            jar_cookies.update(cookies_dict)
+            jar_host_only = getattr(jar, "_host_only_cookies", None)
+            if jar_host_only is not None:
+                jar_host_only.update(host_only)
+            return
+        # v1: список Morsel'ов (legacy).
+        if isinstance(payload, list):
+            for cookie in payload:
+                jar.update_cookies({cookie.key: cookie})
+            return
+        raise ValueError(
+            f"неизвестный формат session blob: {type(payload).__name__}"
+        )
 
     async def _restore_cookies_into(self, jar: CookieJar) -> None:
         """Заливает cookies в свежий ``CookieJar`` из БД или бриджа."""
@@ -294,11 +442,10 @@ class HabrClient(BaseJobSiteClient):
                 blob = None
             if blob:
                 try:
-                    for cookie in self._blob_to_cookies(blob):
-                        jar.update_cookies({cookie.key: cookie})
+                    self._apply_blob_to_jar(blob, jar)
                     logger.info(
-                        "[session] cookies загружены из БД (user_id=%s)",
-                        self.user_id,
+                        "[session] cookies загружены из БД (user_id=%s, "
+                        "bytes=%d)", self.user_id, len(blob),
                     )
                     return
                 except Exception as e:
@@ -309,9 +456,11 @@ class HabrClient(BaseJobSiteClient):
         bridge_blob = _OTP_BRIDGE.get(self.email)
         if bridge_blob:
             try:
-                for cookie in self._blob_to_cookies(bridge_blob):
-                    jar.update_cookies({cookie.key: cookie})
-                logger.info("[session] cookies загружены из in-memory бриджа")
+                self._apply_blob_to_jar(bridge_blob, jar)
+                logger.info(
+                    "[session] cookies загружены из in-memory бриджа "
+                    "(email=%s, bytes=%d)", self.email, len(bridge_blob),
+                )
             except Exception as e:
                 logger.warning(
                     "[session] не удалось разобрать blob из бриджа: %s", e
@@ -396,22 +545,37 @@ class HabrClient(BaseJobSiteClient):
         sitekey: str,
         email: str,
         password: str,
+        nickname: str | None = None,
     ) -> dict[str, Any]:
+        """POST ``/ru/register/start`` с свежей капчей.
+
+        Если ``nickname`` не передан — берётся ``email.split("@")[0]``
+        (исторический дефолт). Передаётся параметром, потому что
+        вызывающий код (``register_habr_account``) может ретраить
+        POST с рандомизированным никнеймом — habr возвращает
+        ``{"errors":{"nickname":"Никнейм недоступен для регистрации"}}``
+        даже на «свежую» local-part temp-почты, если такой ник уже
+        кем-то зарегистрирован на habr.
+        """
         logger.info("[account] решаю капчу для регистрации")
         captcha = await self._solver.solve(register_link, sitekey)
         if not captcha.success:
             raise RuntimeError(f"Капча не решена: {captcha.error}")
 
+        effective_nickname = nickname or email.split("@")[0]
         payload = {
             "email": email,
-            "nickname": email.split("@")[0],
+            "nickname": effective_nickname,
             "password1": password,
             "password2": password,
             "agree": "on",
             "cplcy": "on",
             "smart-token": captcha.token,
         }
-        logger.info("[account] POST /ru/register/start (email=%s)", email)
+        logger.info(
+            "[account] POST /ru/register/start (email=%s, nickname=%s)",
+            email, effective_nickname,
+        )
         async with self.session.post(
             f"{ACCOUNT_BASE}/ru/register/start/{page_token}",
             data=payload,
@@ -488,19 +652,141 @@ class HabrClient(BaseJobSiteClient):
     # ── состояние сессии ──────────────────────────────────────────────
 
     async def is_authenticated(self) -> bool:
-        """Проверяет, валидна ли сессия на career.habr.com."""
-        logger.info("auth habr checking")
+        """Проверяет, валидна ли сессия на career.habr.com.
+
+        Сценарий: запрашиваем приватную страницу профиля и проверяем,
+        что career.habr.com не отредиректил нас на форму логина и в HTML
+        присутствует маркер «Ссылка на профиль» из шапки авторизованного
+        юзера. Любая сетевая ошибка / 5xx трактуется как «не залогинены»,
+        чтобы caller мог сразу инициировать повторный логин.
+        """
         try:
             async with self.session.get(f"{BASE}/profile/personal/edit") as r:
                 r.raise_for_status()
-                final = await r.text
-                await r.read()
+                final_url = str(r.url)
+                body = await r.text()
         except Exception as exc:  # noqa: BLE001
             logger.warning("[career] проверка сессии упала: %s", exc)
             return False
-        authed = "Ссылка на профиль" in final
-        logger.info("[career] сессия валидна: %s (url=%s)", authed, final)
+        # Если career перенаправил на /users/auth/* — это анонимная сессия,
+        # даже если HTTP-статус 200.
+        if "/users/auth/" in final_url:
+            logger.info(
+                "[career] сессия невалидна: редирект на форму логина (%s)",
+                final_url,
+            )
+            return False
+        authed = "Ссылка на профиль" in body
+        logger.info(
+            "[career] сессия валидна: %s (url=%s)", authed, final_url,
+        )
         return authed
+
+    # ── re-login по сохранённым в БД учётным данным ───────────────────
+
+    async def full_login(self, *, email: str, password: str) -> bool:
+        """Полный пайплайн логина: account → ident → career SSO.
+
+        Используется и при первичной регистрации (см.
+        ``verify_habr_connect_flow``), и при «протухшей» сессии
+        воркера (см. :meth:`ensure_authenticated_or_relogin`). Возвращает
+        ``True``, если в итоге залогинены и на career.habr.com.
+        """
+        try:
+            _, page_token, sitekey = await self.discover_register_flow()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "[career] discover_register_flow упал при re-login: %s", exc,
+            )
+            return False
+        try:
+            ok = await self.login(
+                page_token=page_token,
+                sitekey=sitekey,
+                email=email,
+                password=password,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "[career] login упал при re-login (email=%s): %s",
+                email, exc,
+            )
+            return False
+        if not ok:
+            logger.warning(
+                "[career] login вернул success=false при re-login (email=%s)",
+                email,
+            )
+            return False
+        try:
+            await self.sso_to_career()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[career] SSO упал при re-login: %s", exc)
+            return False
+        return True
+
+    async def relogin_from_db(self, user_id: uuid.UUID) -> bool:
+        """Подтянуть учётные данные из БД и переавторизоваться.
+
+        Логин делается под аккаунтом юзера на habr — основной email
+        достаём из распарсенного резюме (``Resume.parsed_data["email"]``),
+        пароль — из ``users.platform_password`` (детерминированно
+        пересчитываем из ``users.id`` через
+        :func:`generate_platform_password`, если по какой-то причине
+        в колонке пусто).
+
+        Возвращает ``True``, если в итоге аутентификация на
+        career.habr.com прошла.
+        """
+        creds = await _load_habr_login_credentials(user_id)
+        if creds is None:
+            logger.warning(
+                "[career] re-login невозможен: у user=%s нет main_email "
+                "в резюме",
+                user_id,
+            )
+            return False
+        email, password = creds
+        # Кладём свежий email на инстанс, чтобы последующий
+        # ``_persist_cookies`` в случае чего обновил бридж под верным
+        # ключом и чтобы from_context fallback на phone_number не
+        # «отравлял» сохранение.
+        self.email = email
+        logger.info(
+            "[career] инициирую re-login для user=%s (email=%s)",
+            user_id, email,
+        )
+        return await self.full_login(email=email, password=password)
+
+    async def ensure_authenticated_or_relogin(
+        self, user_id: uuid.UUID,
+    ) -> bool:
+        """Гарантировать валидную сессию: проверить и при необходимости
+        перелогиниться по сохранённым в БД учётным данным.
+
+        Возвращает ``True``, если после всех попыток на career.habr.com
+        мы залогинены. Cookies автоматически сохранятся в
+        ``platform_credentials.encrypted_session`` при выходе из
+        ``async with HabrClient`` (см. :meth:`__aexit__`), поэтому
+        отдельно вызывать ``save_session`` не требуется.
+        """
+        if await self.is_authenticated():
+            return True
+        logger.warning(
+            "[career] habr-сессия невалидна — пробую повторный логин "
+            "(user=%s)", user_id,
+        )
+        relogged = await self.relogin_from_db(user_id)
+        if not relogged:
+            return False
+        # Свежая проверка: убеждаемся, что после login + sso мы реально
+        # видим приватные страницы (а не сидим в анонимной сессии).
+        ok = await self.is_authenticated()
+        logger.info(
+            "[career] post-relogin is_authenticated=%s (user=%s)",
+            ok, user_id,
+        )
+        return ok
 
     async def needs_onboarding(self) -> bool:
         """True, если онбординг ещё не пройден."""
@@ -629,6 +915,114 @@ class HabrClient(BaseJobSiteClient):
                 data = {"status_code": status, "url": final}
         logger.info("[career] /onboarding/complete -> %s", data)
         return data
+
+    # ── смена никнейма на career ──────────────────────────────────────
+
+    async def change_career_nickname(self, new_login: str) -> bool:
+        """Поменять ``user[login]`` на ``new_login`` в профиле career.
+
+        Используется сразу после ``confirm_email_change`` — иначе на
+        career-аккаунте остаётся никнейм, выведенный из local-part
+        временной почты, под которой шла регистрация
+        (``55zdxkor@tt.coda.ink`` → ``55zdxkor``), и при повторном
+        подключении площадки ``register/start`` падает с
+        ``{"errors":{"nickname":"Никнейм недоступен для регистрации"}}``.
+
+        Реальный запрос (см. devtools формы ``/profile/personal/edit``):
+
+        ``POST /profile/personal`` с multipart/form-data,
+        ``_method=patch``, ``authenticity_token=<csrf>``,
+        ``user[login]=<new_login>``, ``commit=Сохранить``. Rails-сторона
+        на успех делает 302 → ``/profile/personal/edit``; на
+        валидационной ошибке возвращает 200 с перерисованной формой,
+        и URL остаётся ``/profile/personal``.
+
+        Поведение:
+
+        * Если текущий никнейм уже совпадает с ``new_login`` — ничего
+          не делаем и возвращаем ``True``.
+        * После POST перепроверяем результат повторным GET'ом
+          ``/profile/personal/edit`` и сравниваем значение
+          ``input[name="user[login]"]`` с ``new_login``.
+
+        Возвращает ``True`` при подтверждённой смене, ``False`` — иначе.
+        """
+        edit_url = f"{BASE}/profile/personal/edit"
+        save_url = f"{BASE}/profile/personal"
+        try:
+            csrf, html = await self._career_page(edit_url)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "[career] change_nickname: не смог открыть %s: %s",
+                edit_url, exc,
+            )
+            return False
+        soup = BeautifulSoup(html, "html.parser")
+        login_input = soup.find("input", attrs={"name": "user[login]"})
+        if login_input is None:
+            logger.warning(
+                "[career] change_nickname: на %s нет input[name=user[login]]",
+                edit_url,
+            )
+            return False
+        current_login = str(login_input.get("value", "")).strip()
+        if current_login == new_login:
+            logger.info(
+                "[career] change_nickname: уже %s, ничего не делаю",
+                new_login,
+            )
+            return True
+
+        boundary, body = _build_multipart_fields(
+            [
+                ("_method", "patch"),
+                ("authenticity_token", csrf),
+                ("user[login]", new_login),
+                ("commit", "Сохранить"),
+            ]
+        )
+        headers = {
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+            "Referer": edit_url,
+            "Origin": BASE,
+        }
+        logger.info(
+            "[career] change_nickname: %s -> %s",
+            current_login or "<empty>", new_login,
+        )
+        async with self.session.post(
+            save_url, data=body, headers=headers,
+        ) as r:
+            status = r.status
+            final_url = str(r.url)
+        logger.info(
+            "[career] change_nickname POST status=%s url=%s",
+            status, final_url,
+        )
+        if status >= 400 or "/users/auth/" in final_url:
+            return False
+        # Перепроверяем по форме — иначе validation error на стороне
+        # habr пройдёт мимо незамеченно (POST → 200 со старым login'ом).
+        try:
+            _, html_after = await self._career_page(edit_url)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "[career] change_nickname: post-check GET упал: %s", exc,
+            )
+            return False
+        soup_after = BeautifulSoup(html_after, "html.parser")
+        login_input_after = soup_after.find(
+            "input", attrs={"name": "user[login]"},
+        )
+        if login_input_after is None:
+            return False
+        actual = str(login_input_after.get("value", "")).strip()
+        ok = actual == new_login
+        logger.info(
+            "[career] change_nickname result=%s (actual=%s expected=%s)",
+            ok, actual, new_login,
+        )
+        return ok
 
     # ── вакансии и отклики ────────────────────────────────────────────
 
@@ -1005,9 +1399,16 @@ class HabrClient(BaseJobSiteClient):
         responses: list[dict] = []
 
         async with HabrClient.from_context(ctx) as client:
-            if not await client.is_authenticated():
+            # Перед каждым проходом — проверка сессии и, если протухла,
+            # повторный логин по сохранённым в БД учётным данным
+            # (main_email из резюме + ``users.platform_password``).
+            # Без этого протухшая сессия мгновенно обнуляет любой
+            # цикл откликов и юзер вынужден переподключать площадку
+            # руками из ``/settings``.
+            if not await client.ensure_authenticated_or_relogin(ctx.user_id):
                 logger.warning(
-                    "[career] habr-сессия невалидна — нужен повторный логин"
+                    "[career] re-login не удался — площадка вернётся "
+                    "в работу после переподключения юзером"
                 )
                 return {
                     "scraped_vacancies": scraped_vacancies,

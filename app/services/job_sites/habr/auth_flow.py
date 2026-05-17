@@ -67,6 +67,7 @@ from app.services.job_sites.habr import (
     USER_AGENT,
     HabrClient,
     YandexCaptchaSolver,
+    derive_career_nickname,
     generate_password,
 )
 from app.services.temp_mail import wait_for_code
@@ -168,6 +169,46 @@ def _is_already_registered(resp: dict[str, Any]) -> bool:
         or "email_taken" in blob
         or "email.taken" in blob
     )
+
+
+def _is_nickname_unavailable(resp: dict[str, Any]) -> bool:
+    """Habr на ``/ru/register/start`` сказал «никнейм недоступен»?
+
+    Появляется, когда habr-аккаунт с таким `login`-ом уже
+    существует (например — мы сами создавали раньше, или это
+    реальный юзер с habr.com). Сигнал — `errors.nickname` с
+    подстрокой «недоступен» / «taken» / «invalid». На такой ответ
+    ретраим start_register с рандомизированным никнеймом.
+    """
+    if resp.get("success"):
+        return False
+    errors = resp.get("errors")
+    if not isinstance(errors, dict) or "nickname" not in errors:
+        return False
+    nickname_err = str(errors.get("nickname") or "").lower()
+    return (
+        "недоступен" in nickname_err
+        or "занят" in nickname_err
+        or "taken" in nickname_err
+        or "invalid" in nickname_err
+        or "unavailable" in nickname_err
+    )
+
+
+def _randomized_nickname(base: str) -> str:
+    """Дозалить base случайным суффиксом так, чтобы влезть в лимиты habr.
+
+    Лимит habr — 30 символов, разрешены [a-z0-9_]. Берём base,
+    обрезаем до 22 символов на всякий случай, дописываем `_` и
+    7 нижне-регистровых alnum-символов (~36^7 = 78b вариантов).
+    """
+    import secrets, string
+    alphabet = string.ascii_lowercase + string.digits
+    suffix = "".join(secrets.choice(alphabet) for _ in range(7))
+    safe_base = "".join(c for c in base.lower() if c.isalnum() or c == "_")
+    if not safe_base:
+        safe_base = "user"
+    return f"{safe_base[:22]}_{suffix}"
 
 
 async def _get_temp_email_token(email: str) -> str | None:
@@ -371,15 +412,55 @@ async def register_habr_account(
             "в БД — пересоздайте ящик через ensure_platform_credentials"
         )
 
+    # До 5 попыток: первый раз с дефолтным никнеймом (email.split("@")[0]),
+    # дальше — с рандомизированным, если habr пожаловался на коллизию.
+    # 5 попыток = 5 капч (каждая ~0.005-0.01$), но реально на 99%
+    # случаев должно хватить второй (рандомные суффиксы из 36^7 ~ 78
+    # миллиардов вариантов). Капчи на ретраях не share-ятся — habr
+    # инвалидирует smart-token после первого использования.
+    _MAX_REGISTER_RETRIES = 5
+
     async with HabrClient(email=temp_email) as c:
         register_link, page_token, sitekey = await c.discover_register_flow()
-        start_resp = await c.start_register(
-            register_link=register_link,
-            page_token=page_token,
-            sitekey=sitekey,
-            email=temp_email,
-            password=password,
-        )
+
+        start_resp: dict[str, Any] = {}
+        attempted_nicknames: list[str] = []
+        current_nickname: str | None = None  # None → дефолт в start_register
+        for attempt in range(_MAX_REGISTER_RETRIES):
+            start_resp = await c.start_register(
+                register_link=register_link,
+                page_token=page_token,
+                sitekey=sitekey,
+                email=temp_email,
+                password=password,
+                nickname=current_nickname,
+            )
+            attempted_nicknames.append(
+                current_nickname or temp_email.split("@")[0]
+            )
+            if start_resp.get("success"):
+                break
+            if _is_nickname_unavailable(start_resp):
+                # Ретраим с рандомизированным никнеймом. Дополнительно
+                # после успешной регистрации мы всё равно перепишем
+                # никнейм через change_career_nickname() в
+                # verify_habr_connect_flow — финальное значение
+                # детерминировано (`derive_career_nickname(user_id)`),
+                # так что временный suffix-никнейм юзеру не видно.
+                base = temp_email.split("@")[0]
+                current_nickname = _randomized_nickname(base)
+                logger.info(
+                    "[habr.auth_flow] register_habr_account(%s): "
+                    "никнейм недоступен (attempt=%d/%d), ретрай с "
+                    "nickname=%s",
+                    temp_email, attempt + 1, _MAX_REGISTER_RETRIES,
+                    current_nickname,
+                )
+                continue
+            # Любая другая ошибка — не повторяем (включая
+            # already-registered: на этой ветке temp_email фиксирован
+            # и каптчи тратить смысла нет).
+            break
 
         if not start_resp.get("success"):
             # habr возвращает ошибку «Аккаунт с такой почтой уже
@@ -413,6 +494,13 @@ async def register_habr_account(
                     "finish_response": None,
                     "logged_in_existing": True,
                 }
+            if _is_nickname_unavailable(start_resp):
+                raise RuntimeError(
+                    f"habr.register/start: за {_MAX_REGISTER_RETRIES} "
+                    f"попыток не подобрали свободный никнейм для "
+                    f"{temp_email}; пробовали {attempted_nicknames!r}; "
+                    f"последний ответ: {start_resp!r}"
+                )
             raise RuntimeError(
                 f"habr.register/start не успешен: {start_resp!r}"
             )
@@ -1125,6 +1213,83 @@ async def verify_habr_connect_flow(
         "[habr.auth_flow] flow finished: user=%s type=%s",
         user_id, flow.flow_type,
     )
+
+    # На этом этапе habr-аккаунт юзера уже либо переехал на основной
+    # email (ветка email_change), либо его пароль был сброшен на наш
+    # ``platform_password`` (ветка password_recovery). Сессионных
+    # cookies, привязанных к user_id, при этом ЕЩЁ нет — все предыдущие
+    # шаги работали либо на временных aiohttp-сессиях, либо через
+    # in-memory OTP-bridge под ключом ``temp_email``. Чтобы воркер
+    # сразу мог обращаться к career.habr.com без переподключения
+    # площадки, делаем полный логин под итоговой парой
+    # ``(main_email, platform_password)`` и сохраняем blob cookies в
+    # ``platform_credentials.encrypted_session`` через
+    # ``HabrClient.__aexit__``. Ошибка финального логина не должна
+    # рушить весь флоу: credential exchange уже зафиксирован у habr,
+    # а воркер при первом проходе сам перелогинится через
+    # ``ensure_authenticated_or_relogin``.
+    try:
+        async with HabrClient(
+            email=flow.main_email, user_id=user_id,
+        ) as client:
+            logged_in = await client.full_login(
+                email=flow.main_email,
+                password=platform_password,
+            )
+            if logged_in:
+                logger.info(
+                    "[habr.auth_flow] session persisted: user=%s",
+                    user_id,
+                )
+                # После confirm_email_change на career-аккаунте всё
+                # ещё лежит исходный никнейм, выведенный из local-part
+                # временной почты регистрации. Если юзер потом
+                # переподключит площадку, register/start под новой
+                # временной почтой может отвалиться с
+                # "Никнейм недоступен для регистрации", потому что
+                # habr найдёт старый аккаунт с таким же ником. Сразу
+                # после успешного логина приводим никнейм к
+                # стабильному, выводимому из user_id, формату.
+                if flow.flow_type == "email_change":
+                    try:
+                        new_nick = derive_career_nickname(user_id)
+                        nick_ok = await client.change_career_nickname(
+                            new_nick,
+                        )
+                        logger.info(
+                            "[habr.auth_flow] post-email-change "
+                            "nickname rotate ok=%s (user=%s, "
+                            "new_nick=%s)",
+                            nick_ok, user_id, new_nick,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "[habr.auth_flow] change_career_nickname "
+                            "упал: %s (user=%s) — оставляю старый "
+                            "никнейм, повторное подключение может "
+                            "получить 'Никнейм недоступен'",
+                            exc, user_id,
+                        )
+            else:
+                logger.warning(
+                    "[habr.auth_flow] финальный логин не прошёл, "
+                    "encrypted_session не сохранён (user=%s) — "
+                    "воркер сделает re-login сам", user_id,
+                )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "[habr.auth_flow] финальный логин упал с исключением: %s "
+            "(user=%s) — воркер сделает re-login сам", exc, user_id,
+        )
+
+    # Бридж под временным ключом теперь не нужен — миграция в БД
+    # уже произошла через ``__aexit__``, а cookies из branch=email_change
+    # были привязаны к ``temp_email`` и потеряли смысл.
+    temp_email = flow.extra.get("temp_email")
+    if temp_email:
+        from app.services.job_sites.habr import _OTP_BRIDGE
+        _OTP_BRIDGE.pop(temp_email, None)
+
     return {"ok": True, "flow_type": flow.flow_type}
 
 
